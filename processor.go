@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/IBM/sarama"
@@ -55,6 +58,9 @@ type Processor struct {
 	lookupTables map[string]*View
 
 	partitionCount int
+
+	// setups counts the sessions Setup has completed for.
+	setups atomic.Int64
 
 	graph *GroupGraph
 
@@ -347,6 +353,12 @@ const (
 	rebalanceBackoffMax  = 5 * time.Second
 )
 
+// rebalanceRetryLimit is how long rejoining may go on failing, with no
+// session set up in between, before the processor stops with the error.
+// It outlasts a broker's restart, and still lets Run's caller learn that
+// Kafka cannot be reached. A var so tests can shorten it.
+var rebalanceRetryLimit = 2 * time.Minute
+
 func (g *Processor) rebalanceLoop(ctx context.Context) (rerr error) {
 	// create kafka consumer
 	consumerGroup, err := g.opts.builders.consumerGroup(g.brokers, string(g.graph.Group()), g.opts.clientID)
@@ -384,7 +396,11 @@ func (g *Processor) rebalanceLoop(ctx context.Context) (rerr error) {
 	}()
 
 	backoff := NewSimpleBackoff(rebalanceBackoffStep, rebalanceBackoffMax)
+	// failingSince is when the first of the retriable errors since the
+	// last session set up was returned; zero for none.
+	var failingSince time.Time
 	for {
+		setups := g.setups.Load()
 		sessionCtx, sessionCtxCancel := context.WithCancel(ctx)
 
 		go func() {
@@ -398,6 +414,31 @@ func (g *Processor) rebalanceLoop(ctx context.Context) (rerr error) {
 		if ctx.Err() != nil {
 			g.log.Printf("Consumer group cancelled. Stopping")
 			return nil
+		}
+
+		// While a broker restarts, Consume fails with errors a later join
+		// gets past: a coordinator loading the group's offsets, moved or
+		// mid-rebalance, or a connection lost or timed out, in the join or
+		// in setting up the partitions (retriableConsumeErrs). sarama
+		// retries a join a few times itself; an error that outlasts those
+		// backs off and rejoins rather than stopping the processor, until
+		// it has failed for rebalanceRetryLimit.
+		if err == nil || g.setups.Load() != setups {
+			failingSince = time.Time{}
+		}
+		if failingSince.IsZero() {
+			failingSince = time.Now()
+		}
+		if err != nil && isRetriableConsumeErr(err) && time.Since(failingSince) < rebalanceRetryLimit {
+			wait := backoff.Duration()
+			g.log.Printf("Consumer group returned a retriable error, rejoining in %v: %v", wait, err)
+			select {
+			case <-time.After(wait):
+				continue
+			case <-ctx.Done():
+				g.log.Printf("Consumer group cancelled. Stopping")
+				return nil
+			}
 		}
 
 		// error consuming, no way to recover so we have to kill the processor
@@ -428,6 +469,43 @@ func (g *Processor) rebalanceLoop(ctx context.Context) (rerr error) {
 		}
 		g.log.Printf("Consumer group returned, Rebalancing.")
 	}
+}
+
+// retriableConsumeErrs are the errors Consume returns while a broker
+// restarts, which a later join gets past: the group's coordinator is
+// unready or has moved, a partition's leader is moving, or the client
+// lost its connection to the broker.
+var retriableConsumeErrs = []error{
+	sarama.ErrOffsetsLoadInProgress,
+	sarama.ErrConsumerCoordinatorNotAvailable,
+	sarama.ErrNotCoordinatorForConsumer,
+	sarama.ErrRebalanceInProgress,
+	sarama.ErrLeaderNotAvailable,
+	sarama.ErrNotLeaderForPartition,
+	sarama.ErrRequestTimedOut,
+	sarama.ErrBrokerNotAvailable,
+	sarama.ErrNetworkException,
+	sarama.ErrNotConnected,
+	sarama.ErrOutOfBrokers,
+	io.EOF,
+	io.ErrUnexpectedEOF,
+	syscall.ECONNREFUSED,
+	syscall.ECONNRESET,
+	syscall.EPIPE,
+}
+
+// isRetriableConsumeErr reports whether err, from Consume, is one of
+// retriableConsumeErrs or a network timeout. Any other network error
+// is not: a TLS alert, such as a certificate the broker refuses,
+// arrives as one and does not clear by rejoining.
+func isRetriableConsumeErr(err error) bool {
+	for _, r := range retriableConsumeErrs {
+		if errors.Is(err, r) {
+			return true
+		}
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func (g *Processor) handleSessionErrors(ctx, sessionCtx context.Context, sessionCtxCancel context.CancelFunc, consumerGroup sarama.ConsumerGroup) {
@@ -683,7 +761,11 @@ func (g *Processor) Setup(session sarama.ConsumerGroupSession) error {
 	}
 	g.mTables.RUnlock()
 
-	return setupErrg.Wait().ErrorOrNil()
+	if err := setupErrg.Wait().ErrorOrNil(); err != nil {
+		return err
+	}
+	g.setups.Add(1)
+	return nil
 }
 
 func (g *Processor) createAssignedPartitions(session sarama.ConsumerGroupSession) error {
