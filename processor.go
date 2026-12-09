@@ -394,6 +394,11 @@ func (g *Processor) rebalanceLoop(ctx context.Context) (rerr error) {
 		err := consumerGroup.Consume(ctx, topics, g)
 		sessionCtxCancel()
 
+		if ctx.Err() != nil {
+			g.log.Printf("Consumer group cancelled. Stopping")
+			return nil
+		}
+
 		// error consuming, no way to recover so we have to kill the processor
 		if err != nil {
 			return fmt.Errorf("error consuming from group consumer: %w", err)
@@ -411,13 +416,16 @@ func (g *Processor) rebalanceLoop(ctx context.Context) (rerr error) {
 			wait = backoff.Duration()
 		}
 
-		select {
-		case <-time.After(wait):
-			g.log.Printf("Consumer group returned, Rebalancing.")
-		case <-ctx.Done():
-			g.log.Printf("Consumer group cancelled. Stopping")
-			return nil
+		// Backoff will be zero in the first iteration or after a longer consume duration.
+		if wait > 0 {
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				g.log.Printf("Consumer group cancelled. Stopping")
+				return nil
+			}
 		}
+		g.log.Printf("Consumer group returned, Rebalancing.")
 	}
 }
 

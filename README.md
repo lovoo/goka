@@ -191,7 +191,15 @@ For details check the [Wiki](https://github.com/lovoo/goka/wiki/Tips#configuring
 ## How to contribute
 
 Contributions are always welcome.
-Please fork the repo, create a pull request against master, and be sure tests pass.
+Please fork the repo, create a pull request against master, and be sure tests pass by runningall tests:
+
+```
+# Start Kafka containers from the examples
+make -C examples/ start
+
+make test-all
+```
+
 See the [GitHub Flow] for details.
 
 Please also notice the [AI Policy].
