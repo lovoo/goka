@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/syndtr/goleveldb/leveldb/util"
 )
@@ -77,6 +79,22 @@ type memory struct {
 	storage   map[string][]byte
 	offset    *int64
 	recovered bool
+
+	// gen counts changes to the set of keys: a write that adds or removes
+	// a key increments it. It is read and written only under the lock, so
+	// two reads under the lock that see the same gen see the same keys.
+	gen uint64
+
+	// sorted caches the keys in order, as they were at generation
+	// sorted.gen. It is current only while sorted.gen equals gen. Its
+	// slice is shared by iterators and is never modified.
+	sorted atomic.Pointer[sortedKeys]
+}
+
+// sortedKeys is the store's keys, sorted, at one generation.
+type sortedKeys struct {
+	gen  uint64
+	keys []string
 }
 
 // NewMemory returns a new in-memory storage.
@@ -109,6 +127,9 @@ func (m *memory) Set(key string, value []byte) error {
 	if value == nil {
 		return fmt.Errorf("cannot write nil value")
 	}
+	if _, exists := m.storage[key]; !exists {
+		m.gen++
+	}
 	m.storage[key] = value
 	return nil
 }
@@ -116,7 +137,10 @@ func (m *memory) Set(key string, value []byte) error {
 func (m *memory) Delete(key string) error {
 	m.Lock()
 	defer m.Unlock()
-	delete(m.storage, key)
+	if _, exists := m.storage[key]; exists {
+		delete(m.storage, key)
+		m.gen++
+	}
 	return nil
 }
 
@@ -128,12 +152,37 @@ func (m *memory) Iterator() (Iterator, error) {
 	m.RLock()
 	storage := make(map[string][]byte, len(m.storage))
 	maps.Copy(storage, m.storage)
+	gen := m.gen
+	cached := m.sorted.Load()
 	m.RUnlock()
+
+	if cached != nil && cached.gen == gen {
+		return &memiter{-1, cached.keys, storage}, nil
+	}
 
 	// Sort the snapshot's keys after releasing the lock: the snapshot is
 	// this iterator's own, and writers need not wait for the sort.
 	keys := slices.Sorted(maps.Keys(storage))
+	m.cacheSorted(gen, keys)
 	return &memiter{-1, keys, storage}, nil
+}
+
+// cacheSorted offers keys, the store's sorted keys at generation gen, as
+// the cache. It keeps whichever of the cached and offered keys is newer,
+// so a slow sort never replaces a newer one. An offer older than the
+// store's current generation may still be kept, but is never used, since
+// readers use the cache only when its generation is current.
+func (m *memory) cacheSorted(gen uint64, keys []string) {
+	offer := &sortedKeys{gen: gen, keys: keys}
+	for {
+		cached := m.sorted.Load()
+		if cached != nil && cached.gen >= gen {
+			return
+		}
+		if m.sorted.CompareAndSwap(cached, offer) {
+			return
+		}
+	}
 }
 
 // Returns an interator on a snapshot of the storage within the specified range of keys.
@@ -145,8 +194,25 @@ func (m *memory) IteratorWithRange(start, limit []byte) (Iterator, error) {
 	if len(limit) == 0 {
 		limit = util.BytesPrefix(start).Limit
 	}
-	storage := make(map[string][]byte)
 	m.RLock()
+	if cached := m.sorted.Load(); cached != nil && cached.gen == m.gen {
+		// The cached keys are current: find the range by binary search
+		// and copy only its values.
+		lo := sort.Search(len(cached.keys), func(i int) bool {
+			return cached.keys[i] >= string(start)
+		})
+		hi := lo + sort.Search(len(cached.keys)-lo, func(i int) bool {
+			return cached.keys[lo+i] > string(limit)
+		})
+		inRange := cached.keys[lo:hi:hi]
+		storage := make(map[string][]byte, len(inRange))
+		for _, k := range inRange {
+			storage[k] = m.storage[k]
+		}
+		m.RUnlock()
+		return &memiter{-1, inRange, storage}, nil
+	}
+	storage := make(map[string][]byte)
 	for k, v := range m.storage {
 		if bytes.Compare([]byte(k), start) > -1 && bytes.Compare([]byte(k), limit) < 1 {
 			keys = append(keys, k)
