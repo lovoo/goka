@@ -16,7 +16,7 @@ func TestMemStorageDelete(t *testing.T) {
 	has, err := storage.Has("key-1")
 	require.NoError(t, err)
 	require.False(t, has)
-	require.Equal(t, 0, len(storage.(*memory).keys))
+	require.Equal(t, 0, len(storage.(*memory).storage))
 
 	err = storage.Set("key-1", []byte("content-1"))
 	require.NoError(t, err)
@@ -24,7 +24,7 @@ func TestMemStorageDelete(t *testing.T) {
 	has, err = storage.Has("key-1")
 	require.NoError(t, err)
 	require.True(t, has)
-	require.Equal(t, 1, len(storage.(*memory).keys))
+	require.Equal(t, 1, len(storage.(*memory).storage))
 
 	err = storage.Delete("key-1")
 	require.NoError(t, err)
@@ -32,7 +32,7 @@ func TestMemStorageDelete(t *testing.T) {
 	has, err = storage.Has("key-1")
 	require.NoError(t, err)
 	require.False(t, has)
-	require.Equal(t, 0, len(storage.(*memory).keys))
+	require.Equal(t, 0, len(storage.(*memory).storage))
 }
 
 func TestMemIter(t *testing.T) {
@@ -264,4 +264,120 @@ func TestLeveldbStorage(t *testing.T) {
 		require.Equal(t, int64(101), offset)
 		require.NoError(t, err)
 	})
+}
+
+func TestMemIterSortsKeysSetAndDeletedInAnyOrder(t *testing.T) {
+	storage := NewMemory()
+	for _, k := range []string{"key-3", "key-1", "key-5", "key-2", "key-4"} {
+		require.NoError(t, storage.Set(k, []byte("v-"+k)))
+	}
+	require.NoError(t, storage.Delete("key-2"))
+	require.NoError(t, storage.Set("key-0", []byte("v-key-0")))
+
+	iter, err := storage.Iterator()
+	require.NoError(t, err)
+	var got []string
+	for iter.Next() {
+		got = append(got, string(iter.Key()))
+	}
+	require.Equal(t, []string{"key-0", "key-1", "key-3", "key-4", "key-5"}, got)
+
+	iter, err = storage.IteratorWithRange([]byte("key-1"), []byte("key-4"))
+	require.NoError(t, err)
+	got = nil
+	for iter.Next() {
+		got = append(got, string(iter.Key()))
+	}
+	require.Equal(t, []string{"key-1", "key-3", "key-4"}, got)
+}
+
+// BenchmarkMemSetNewKey measures adding a key to a store that already
+// holds many; it must not grow with the store's size.
+func BenchmarkMemSetNewKey(b *testing.B) {
+	for _, n := range []int{1000, 100000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			storage := NewMemory()
+			for i := 0; i < n; i++ {
+				storage.Set(fmt.Sprintf("key-%09d", i), []byte("v"))
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				storage.Set(fmt.Sprintf("new-%09d", i), []byte("v"))
+			}
+		})
+	}
+}
+
+func benchMemStore(n int) Storage {
+	storage := NewMemory()
+	for i := 0; i < n; i++ {
+		storage.Set(fmt.Sprintf("key-%09d", i), []byte("v"))
+	}
+	return storage
+}
+
+// BenchmarkMemIterator measures creating an iterator over the whole store.
+func BenchmarkMemIterator(b *testing.B) {
+	for _, n := range []int{1000, 100000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			storage := benchMemStore(n)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				iter, _ := storage.Iterator()
+				iter.Release()
+			}
+		})
+	}
+}
+
+// BenchmarkMemIteratorWithRange measures creating an iterator over 100 keys.
+func BenchmarkMemIteratorWithRange(b *testing.B) {
+	for _, n := range []int{1000, 100000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			storage := benchMemStore(n)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				iter, _ := storage.IteratorWithRange([]byte("key-000000100"), []byte("key-000000199"))
+				iter.Release()
+			}
+		})
+	}
+}
+
+// BenchmarkMemSetWhileIterating measures overwriting a key while another
+// goroutine keeps creating iterators, so the writer waits on the iterators'
+// hold of the lock. It also reports the slowest single write.
+func BenchmarkMemSetWhileIterating(b *testing.B) {
+	for _, n := range []int{1000, 100000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			storage := benchMemStore(n)
+			stop := make(chan struct{})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					iter, _ := storage.Iterator()
+					iter.Release()
+				}
+			}()
+			var slowest time.Duration
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				began := time.Now()
+				storage.Set("key-000000000", []byte("v"))
+				if d := time.Since(began); d > slowest {
+					slowest = d
+				}
+			}
+			b.StopTimer()
+			close(stop)
+			<-done
+			b.ReportMetric(float64(slowest.Nanoseconds()), "max-ns")
+		})
+	}
 }
