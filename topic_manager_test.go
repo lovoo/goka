@@ -244,6 +244,8 @@ func TestTM_EnsureStreamExists(t *testing.T) {
 			bm.client.EXPECT().Topics().Return([]string{"some-topic"}, nil),
 			bm.client.EXPECT().Partitions("some-topic").Return([]int32{0}, nil),
 		)
+		bm.client.EXPECT().Config().Return(DefaultConfig())
+		bm.client.EXPECT().Brokers().Return(nil)
 		bm.admin.EXPECT().CreateTopic(gomock.Any(), gomock.Any(), false).Return(nil)
 
 		err := tm.EnsureStreamExists(topic, npar)
@@ -307,6 +309,8 @@ func TestTM_createTopic(t *testing.T) {
 			bm.client.EXPECT().Topics().Return([]string{"some-topic"}, nil),
 			bm.client.EXPECT().Partitions("some-topic").Return([]int32{0}, nil),
 		)
+		bm.client.EXPECT().Config().Return(DefaultConfig())
+		bm.client.EXPECT().Brokers().Return(nil)
 
 		bm.admin.EXPECT().CreateTopic(gomock.Any(), gomock.Any(), false).Return(nil)
 		err := tm.createTopic(topic, npar, rfactor, config)
@@ -501,6 +505,8 @@ func TestTM_EnsureTopicExists(t *testing.T) {
 			bm.client.EXPECT().Topics().Return([]string{"some-topic"}, nil),
 			bm.client.EXPECT().Partitions("some-topic").Return([]int32{0}, nil),
 		)
+		bm.client.EXPECT().Config().Return(DefaultConfig())
+		bm.client.EXPECT().Brokers().Return(nil)
 
 		bm.admin.EXPECT().CreateTopic(gomock.Any(), gomock.Any(), false).Return(nil)
 
@@ -575,4 +581,126 @@ func TestTM_EnsureTopicExists(t *testing.T) {
 		err = tm.EnsureTopicExists(topic, npar, rfactor, config)
 		require.Error(t, err)
 	})
+}
+
+// metadataBroker starts a mock broker answering metadata requests with
+// responses, in turn, and returns a client-side broker for it.
+func metadataBroker(t *testing.T, id int32, responses ...any) *sarama.Broker {
+	mb := sarama.NewMockBroker(t, id)
+	t.Cleanup(mb.Close)
+	mb.SetHandlerByMap(map[string]sarama.MockResponse{
+		"ApiVersionsRequest": sarama.NewMockApiVersionsResponse(t),
+		"MetadataRequest":    sarama.NewMockSequence(responses...),
+	})
+	b := sarama.NewBroker(mb.Addr())
+	t.Cleanup(func() { _ = b.Close() })
+	return b
+}
+
+func TestTM_waitForCreated(t *testing.T) {
+	const topic = "some-topic"
+	knows := func(id int32) *sarama.MockMetadataResponse {
+		return sarama.NewMockMetadataResponse(t).SetLeader(topic, 0, id)
+	}
+	unknown := func() *sarama.MockMetadataResponse {
+		return sarama.NewMockMetadataResponse(t)
+	}
+	expectListed := func(bm *builderMock) {
+		bm.client.EXPECT().RefreshMetadata().Return(nil).AnyTimes()
+		bm.client.EXPECT().Topics().Return([]string{topic}, nil).AnyTimes()
+		bm.client.EXPECT().Partitions(topic).Return([]int32{0}, nil).AnyTimes()
+		bm.client.EXPECT().Config().Return(DefaultConfig()).AnyTimes()
+	}
+
+	// One broker lists the topic, as the client's does, but another learns
+	// of it only on the second ask: waitForCreated must not return before.
+	t.Run("waits-for-a-lagging-broker", func(t *testing.T) {
+		tm, bm, ctrl := createTopicManager(t)
+		defer ctrl.Finish()
+		expectListed(bm)
+		lagging := metadataBroker(t, 2, unknown(), knows(2))
+		bm.client.EXPECT().Brokers().Return([]*sarama.Broker{
+			metadataBroker(t, 1, knows(1), knows(1)),
+			lagging,
+		}).Times(2)
+
+		require.NoError(t, tm.waitForCreated(topic))
+	})
+
+	// A partition the broker lists without a leader isn't ready either.
+	t.Run("waits-for-a-leader", func(t *testing.T) {
+		tm, bm, ctrl := createTopicManager(t)
+		defer ctrl.Finish()
+		expectListed(bm)
+		leaderless := sarama.NewMockMetadataResponse(t).SetLeader(topic, 0, -1)
+		bm.client.EXPECT().Brokers().Return([]*sarama.Broker{
+			metadataBroker(t, 1, leaderless, knows(1)),
+		}).Times(2)
+
+		require.NoError(t, tm.waitForCreated(topic))
+	})
+
+	// A broker that can't be reached serves no stale metadata, so it is
+	// skipped rather than waited for.
+	t.Run("skips-an-unreachable-broker", func(t *testing.T) {
+		tm, bm, ctrl := createTopicManager(t)
+		defer ctrl.Finish()
+		expectListed(bm)
+		dead := sarama.NewMockBroker(t, 2)
+		addr := dead.Addr()
+		dead.Close()
+		bm.client.EXPECT().Brokers().Return([]*sarama.Broker{
+			metadataBroker(t, 1, knows(1)),
+			sarama.NewBroker(addr),
+		})
+
+		require.NoError(t, tm.waitForCreated(topic))
+	})
+
+	// A broker that never learns of the topic makes the wait time out.
+	t.Run("times-out", func(t *testing.T) {
+		tm, bm, ctrl := createTopicManager(t)
+		defer ctrl.Finish()
+		tm.topicManagerConfig.CreateTopicTimeout = 300 * time.Millisecond
+		expectListed(bm)
+		never := metadataBroker(t, 1, unknown(), unknown(), unknown())
+		bm.client.EXPECT().Brokers().Return([]*sarama.Broker{never}).MinTimes(1)
+
+		require.ErrorContains(t, tm.waitForCreated(topic), "timed out")
+	})
+}
+
+func TestTM_topicLedIn(t *testing.T) {
+	const topic = "some-topic"
+	resp := func(topics ...*sarama.TopicMetadata) *sarama.MetadataResponse {
+		return &sarama.MetadataResponse{Topics: topics}
+	}
+	led := func(name string, leaders ...int32) *sarama.TopicMetadata {
+		tm := &sarama.TopicMetadata{Name: name}
+		for i, l := range leaders {
+			tm.Partitions = append(tm.Partitions, &sarama.PartitionMetadata{ID: int32(i), Leader: l})
+		}
+		return tm
+	}
+
+	for _, tc := range []struct {
+		name string
+		resp *sarama.MetadataResponse
+		want bool
+	}{
+		{"every partition led", resp(led(topic, 1, 2)), true},
+		{"listed among others", resp(led("other", 1), led(topic, 3)), true},
+		{"absent", resp(led("other", 1)), false},
+		{"unknown", resp(&sarama.TopicMetadata{Name: topic, Err: sarama.ErrUnknownTopicOrPartition}), false},
+		{"in error with a led partition", resp(&sarama.TopicMetadata{Name: topic, Err: sarama.ErrLeaderNotAvailable, Partitions: led(topic, 1).Partitions}), false},
+		{"no partitions", resp(led(topic)), false},
+		{"a partition without a leader", resp(led(topic, 1, -1)), false},
+		{"a partition in error", resp(&sarama.TopicMetadata{Name: topic, Partitions: []*sarama.PartitionMetadata{
+			{ID: 0, Leader: 1, Err: sarama.ErrLeaderNotAvailable},
+		}}), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, topicLedIn(tc.resp, topic))
+		})
+	}
 }

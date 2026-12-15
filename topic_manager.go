@@ -241,7 +241,11 @@ func (m *topicManager) waitForCreated(topic string) error {
 		_, err := m.Partitions(topic)
 		switch err {
 		case nil:
-			return nil
+			if m.createdOnAllBrokers(topic) {
+				return nil
+			}
+			// the other brokers usually catch up within milliseconds
+			time.Sleep(createdOnAllBrokersPoll)
 		case errTopicNotFound:
 			time.Sleep(time.Second)
 		default:
@@ -249,6 +253,55 @@ func (m *topicManager) waitForCreated(topic string) error {
 		}
 	}
 	return fmt.Errorf("waiting for topic %s to be created timed out", topic)
+}
+
+// createdOnAllBrokersPoll is how long waitForCreated waits before asking
+// the brokers again, once its own client lists the topic.
+const createdOnAllBrokersPoll = 100 * time.Millisecond
+
+// createdOnAllBrokers reports whether every broker that answers lists the
+// topic with a leader for each of its partitions. A broker learns of a new
+// topic some time after the controller creates it, and until then tells any
+// client that asks it that the topic does not exist, so a topic one broker
+// lists can still be unknown to a consumer or producer asking another. A
+// broker that cannot be reached is skipped, since no client can get stale
+// metadata from it either.
+func (m *topicManager) createdOnAllBrokers(topic string) bool {
+	conf := m.client.Config()
+	for _, broker := range m.client.Brokers() {
+		// opening an open broker returns ErrAlreadyConnected, which is fine
+		_ = broker.Open(conf)
+		req := sarama.NewMetadataRequest(conf.Version, []string{topic})
+		req.AllowAutoTopicCreation = false
+		resp, err := broker.GetMetadata(req)
+		if err != nil {
+			continue
+		}
+		if !topicLedIn(resp, topic) {
+			return false
+		}
+	}
+	return true
+}
+
+// topicLedIn reports whether resp lists topic with at least one partition,
+// each with a leader.
+func topicLedIn(resp *sarama.MetadataResponse, topic string) bool {
+	for _, t := range resp.Topics {
+		if t.Name != topic {
+			continue
+		}
+		if t.Err != sarama.ErrNoError || len(t.Partitions) == 0 {
+			return false
+		}
+		for _, p := range t.Partitions {
+			if p.Err != sarama.ErrNoError || p.Leader < 0 {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (m *topicManager) adminSupported() bool {
