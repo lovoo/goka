@@ -47,7 +47,12 @@ func NewTopicManager(brokers []string, saramaConfig *sarama.Config, topicManager
 	if err != nil {
 		return nil, fmt.Errorf("Error creating the kafka client: %v", err)
 	}
-	return newTopicManager(saramaConfig, topicManagerConfig, client, checkBroker)
+	tm, err := newTopicManager(saramaConfig, topicManagerConfig, client, checkBroker)
+	if err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+	return tm, nil
 }
 
 func newTopicManager(saramaConfig *sarama.Config, topicManagerConfig *TopicManagerConfig, client sarama.Client, check checkFunc) (*topicManager, error) {
@@ -64,10 +69,20 @@ func newTopicManager(saramaConfig *sarama.Config, topicManagerConfig *TopicManag
 		return nil, errors.New("no brokers active in current client")
 	}
 
-	broker := activeBrokers[0]
-	err := check(broker, saramaConfig)
-	if err != nil {
-		return nil, err
+	// The client lists its brokers in no fixed order, and one that is
+	// down stays listed until its metadata is refreshed, so any one of
+	// them that can be reached will do.
+	var errs []error
+	for _, broker := range activeBrokers {
+		err := check(broker, saramaConfig)
+		if err == nil {
+			errs = nil
+			break
+		}
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
 	}
 
 	admin, err := sarama.NewClusterAdminFromClient(client)
