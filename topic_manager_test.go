@@ -2,6 +2,7 @@ package goka
 
 import (
 	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -136,6 +137,99 @@ func TestTM_newTopicManager(t *testing.T) {
 		_, err := newTopicManager(DefaultConfig(), NewTopicManagerConfig(), bm.client, falseCheckFunc)
 		require.Equal(t, err.Error(), "broker check error")
 	})
+	t.Run("succeed_past_unreachable_brokers", func(t *testing.T) {
+		ctrl := NewMockController(t)
+		defer ctrl.Finish()
+		bm := newBuilderMock(ctrl)
+
+		bm.client.EXPECT().Controller().Return(nil, nil)
+		bm.client.EXPECT().Config().Return(nil)
+		dead, live := sarama.NewBroker("dead:9092"), sarama.NewBroker("live:9092")
+		bm.client.EXPECT().Brokers().Return([]*sarama.Broker{dead, dead, live})
+		var checked []string
+		check := func(broker Broker, config *sarama.Config) error {
+			checked = append(checked, broker.Addr())
+			if broker.Addr() == "dead:9092" {
+				return errors.New("unreachable")
+			}
+			return nil
+		}
+		tm, err := newTopicManager(DefaultConfig(), NewTopicManagerConfig(), bm.client, check)
+		require.NoError(t, err)
+		require.NotNil(t, tm)
+		require.Equal(t, []string{"dead:9092", "dead:9092", "live:9092"}, checked)
+	})
+	t.Run("fail_every_broker", func(t *testing.T) {
+		ctrl := NewMockController(t)
+		defer ctrl.Finish()
+		bm := newBuilderMock(ctrl)
+
+		bm.client.EXPECT().Brokers().Return([]*sarama.Broker{sarama.NewBroker("a:9092"), sarama.NewBroker("b:9092")})
+		check := func(broker Broker, config *sarama.Config) error {
+			return errors.New(broker.Addr() + " unreachable")
+		}
+		_, err := newTopicManager(DefaultConfig(), NewTopicManagerConfig(), bm.client, check)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "a:9092 unreachable")
+		require.Contains(t, err.Error(), "b:9092 unreachable")
+	})
+}
+
+// orderedClient is a sarama.Client that lists its brokers in a set order,
+// where a real client lists them in a map's random one.
+type orderedClient struct {
+	sarama.Client
+	brokers []*sarama.Broker
+}
+
+func (c orderedClient) Brokers() []*sarama.Broker { return c.brokers }
+
+// A topic manager is made while the cluster still lists a broker that
+// refuses connections, whether the client lists that broker first or
+// last. The check is the real one, against a real refused connection.
+func TestTM_newTopicManagerWithABrokerDown(t *testing.T) {
+	seed := sarama.NewMockBroker(t, 1)
+	defer seed.Close()
+	// A port that was just free, so nothing listens on it.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	deadAddr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	seed.SetHandlerByMap(map[string]sarama.MockResponse{
+		"ApiVersionsRequest": sarama.NewMockApiVersionsResponse(t),
+		"MetadataRequest": sarama.NewMockMetadataResponse(t).
+			SetBroker(seed.Addr(), seed.BrokerID()).
+			SetBroker(deadAddr, 2).
+			SetController(seed.BrokerID()),
+	})
+	config := DefaultConfig()
+	config.Version = sarama.V2_0_0_0
+	config.Net.DialTimeout = time.Second
+	client, err := sarama.NewClient([]string{seed.Addr()}, config)
+	require.NoError(t, err)
+	defer client.Close()
+
+	var dead, live *sarama.Broker
+	for _, b := range client.Brokers() {
+		switch b.Addr() {
+		case deadAddr:
+			dead = b
+		case seed.Addr():
+			live = b
+		}
+	}
+	require.NotNil(t, dead, "the client lists the dead broker")
+	require.NotNil(t, live, "the client lists the live broker")
+
+	for name, order := range map[string][]*sarama.Broker{
+		"dead_first": {dead, live},
+		"dead_last":  {live, dead},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := newTopicManager(config, NewTopicManagerConfig(), orderedClient{client, order}, checkBroker)
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestTM_Close(t *testing.T) {
