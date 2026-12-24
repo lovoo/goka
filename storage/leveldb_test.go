@@ -2,7 +2,6 @@ package storage
 
 import (
 	"fmt"
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -22,10 +21,7 @@ func init() {
 }
 
 func BenchmarkStateStorage_unbatched(b *testing.B) {
-	tmpdir, err := os.MkdirTemp("", "benchmark_statestorage_unbatched")
-	require.NoError(b, err)
-
-	db, err := leveldb.OpenFile(tmpdir, nil)
+	db, err := leveldb.OpenFile(b.TempDir(), nil)
 	require.NoError(b, err)
 
 	storage, err := New(db)
@@ -39,10 +35,7 @@ func BenchmarkStateStorage_unbatched(b *testing.B) {
 }
 
 func BenchmarkStateStorage_transactioned(b *testing.B) {
-	tmpdir, err := os.MkdirTemp("", "benchmark_statestorage_transactioned")
-	require.NoError(b, err)
-
-	db, err := leveldb.OpenFile(tmpdir, nil)
+	db, err := leveldb.OpenFile(b.TempDir(), nil)
 	require.NoError(b, err)
 
 	storage, err := New(db)

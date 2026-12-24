@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -306,10 +305,8 @@ func TestRebalance(t *testing.T) {
 		group              = goka.Group(fmt.Sprintf("goka-systemtest-rebalance-%d", time.Now().Unix()))
 		inputStream string = string(group) + "-input"
 		joinTable   string = string(group) + "-join"
-		basepath           = "/tmp/goka-rebalance-test"
+		basepath           = t.TempDir()
 	)
-
-	require.NoError(t, os.RemoveAll(basepath))
 
 	tmc := goka.NewTopicManagerConfig()
 	tmc.Table.Replication = 1
@@ -652,6 +649,8 @@ func TestMessageCommit(t *testing.T) {
 	// Start a processor a couple of times that accumulates the emitted value.
 	// It always end up with a state of "10", but only consume the messages the first time.
 	// The second and third time it will just start as there are no new message in the topic.
+	// The processors share one directory, as a restarted one would find its state.
+	storageDir := t.TempDir()
 	for range 3 {
 		done := make(chan struct{})
 		ctx, cancel := context.WithCancel(context.Background())
@@ -668,6 +667,7 @@ func TestMessageCommit(t *testing.T) {
 			goka.Persist(new(codec.Int64)),
 		),
 			goka.WithTopicManagerBuilder(tmBuilder),
+			goka.WithStorageBuilder(storage.DefaultBuilder(storageDir)),
 		)
 		require.NoError(t, err)
 		// run a new processor

@@ -139,10 +139,7 @@ func TestSetGet(t *testing.T) {
 		hasKey bool
 	)
 
-	tmpdir, err := os.MkdirTemp("", "goka_storage_TestSetGet")
-	require.NoError(t, err)
-
-	db, err := leveldb.OpenFile(tmpdir, nil)
+	db, err := leveldb.OpenFile(t.TempDir(), nil)
 	require.NoError(t, err)
 
 	storage, err := New(db)
@@ -194,8 +191,7 @@ func TestSetGet(t *testing.T) {
 }
 
 func TestLeveldbStorage(t *testing.T) {
-	path, err := os.MkdirTemp("", "goka_storage_leveldb_test")
-	require.NoError(t, err)
+	path := t.TempDir()
 
 	newStorage := func(delete bool, t *testing.T) Storage {
 		if delete {

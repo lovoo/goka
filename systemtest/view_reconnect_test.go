@@ -10,6 +10,7 @@ import (
 	"github.com/lovoo/goka"
 	"github.com/lovoo/goka/codec"
 	"github.com/lovoo/goka/multierr"
+	"github.com/lovoo/goka/storage"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,6 +62,7 @@ func TestView_Reconnect(t *testing.T) {
 		goka.WithViewAutoReconnect(),
 		goka.WithViewConsumerSaramaBuilder(goka.SaramaConsumerBuilderWithConfig(cfg)),
 		goka.WithViewTopicManagerBuilder(goka.TopicManagerBuilderWithConfig(cfg, goka.NewTopicManagerConfig())),
+		goka.WithViewStorageBuilder(storage.DefaultBuilder(t.TempDir())),
 	)
 	require.NoError(t, err)
 

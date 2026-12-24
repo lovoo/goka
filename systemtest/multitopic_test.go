@@ -11,6 +11,7 @@ import (
 	"github.com/lovoo/goka"
 	"github.com/lovoo/goka/codec"
 	"github.com/lovoo/goka/multierr"
+	"github.com/lovoo/goka/storage"
 	"github.com/stretchr/testify/require"
 )
 
@@ -59,10 +60,13 @@ func TestMultiTopics(t *testing.T) {
 			goka.Persist(new(codec.Int64)),
 		),
 		goka.WithTopicManagerBuilder(goka.TopicManagerBuilderWithTopicManagerConfig(tmc)),
+		goka.WithStorageBuilder(storage.DefaultBuilder(t.TempDir())),
 	)
 	require.NoError(t, err)
 
-	view, err := goka.NewView(brokers, table, new(codec.Int64))
+	view, err := goka.NewView(brokers, table, new(codec.Int64),
+		goka.WithViewStorageBuilder(storage.DefaultBuilder(t.TempDir())),
+	)
 	require.NoError(t, err)
 
 	var emitters []*goka.Emitter

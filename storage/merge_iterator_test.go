@@ -3,7 +3,6 @@ package storage
 import (
 	"bytes"
 	"fmt"
-	"os"
 	"testing"
 
 	"github.com/syndtr/goleveldb/leveldb"
@@ -12,37 +11,14 @@ import (
 // TeardownFunc cleans up state after tests.
 type TeardownFunc func(*testing.T)
 
-// TempDir creates a new temporary directory and returns an associatd clean up
-// function that should be called after the test.
-func TempDir(t *testing.T) (string, TeardownFunc) {
-	t.Helper()
-
-	path, err := os.MkdirTemp(os.TempDir(), "goka_test_")
-	if err != nil {
-		t.Fatalf("error creating temporary directory: %v", err)
-	}
-
-	return path, func(t *testing.T) {
-		t.Helper()
-
-		if err := os.RemoveAll(path); err != nil {
-			t.Errorf("error removing temporary directory: %v", err)
-		}
-	}
-
-}
-
 // NewLevelDB returns a ready to use LevelDB storage instance and an
 // associated teardown function that should be called after the test to close the
-// database and clean up the temporary files.
+// database.
 func NewLevelDB(t *testing.T) (Storage, TeardownFunc) {
 	t.Helper()
 
-	path, cleanTemp := TempDir(t)
-
-	db, err := leveldb.OpenFile(path, nil)
+	db, err := leveldb.OpenFile(t.TempDir(), nil)
 	if err != nil {
-		cleanTemp(t)
 		t.Fatalf("error opening leveldb: %v", err)
 	}
 
@@ -52,8 +28,6 @@ func NewLevelDB(t *testing.T) (Storage, TeardownFunc) {
 		if err := db.Close(); err != nil {
 			t.Errorf("error closing leveldb: %v", err)
 		}
-
-		cleanTemp(t)
 	}
 
 	st, err := New(db)
