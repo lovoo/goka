@@ -1,17 +1,13 @@
 package storage
 
 import (
-	"os"
 	"testing"
 
 	"github.com/syndtr/goleveldb/leveldb"
 )
 
 func TestIterator(t *testing.T) {
-	tmpdir, err := os.MkdirTemp("", "goka_storage_TestIterator")
-	assertNil(t, err)
-
-	db, err := leveldb.OpenFile(tmpdir, nil)
+	db, err := leveldb.OpenFile(t.TempDir(), nil)
 	assertNil(t, err)
 
 	st, err := New(db)

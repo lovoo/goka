@@ -1,7 +1,6 @@
 package goka
 
 import (
-	"os"
 	"testing"
 
 	"github.com/lovoo/goka/codec"
@@ -11,10 +10,7 @@ import (
 )
 
 func TestIterator(t *testing.T) {
-	tmpdir, err := os.MkdirTemp("", "goka_storage_TestIterator")
-	require.NoError(t, err)
-
-	db, err := leveldb.OpenFile(tmpdir, nil)
+	db, err := leveldb.OpenFile(t.TempDir(), nil)
 	require.NoError(t, err)
 
 	st, err := storage.New(db)
