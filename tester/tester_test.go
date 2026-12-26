@@ -83,3 +83,45 @@ func TestTesterConsume(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestTesterConsumeWhileStopping(t *testing.T) {
+	gkt := New(t)
+
+	proc, err := goka.NewProcessor(nil,
+		goka.DefineGroup("test", goka.Input("input", new(codec.String), func(ctx goka.Context, msg any) {
+			time.Sleep(50 * time.Millisecond)
+		})),
+		goka.WithTester(gkt))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- proc.Run(ctx)
+	}()
+	proc.WaitForReady()
+
+	consumed := make(chan struct{})
+	go func() {
+		defer close(consumed)
+		gkt.Consume("input", "key", "value")
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+	<-consumed
+	require.NoError(t, <-done)
+}
+
+func TestSessionCatchupAfterClose(t *testing.T) {
+	gkt := New(t)
+	gkt.pushMessage("input", "key", []byte("value"), time.Time{}, nil)
+
+	for range 50 {
+		session := newCgSession(context.Background(), 0, newConsumerGroup(t, gkt), []string{"input"})
+		session.cancel()
+		session.claims["input"].close()
+
+		require.NotPanics(t, func() { session.catchupAndWait() })
+	}
+}

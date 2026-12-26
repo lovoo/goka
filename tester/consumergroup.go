@@ -81,6 +81,8 @@ func (cg *consumerGroup) Consume(ctx context.Context, topics []string, handler s
 			case <-innerCtx.Done():
 			case <-session.ctx.Done():
 			}
+			session.mCatchup.Lock()
+			defer session.mCatchup.Unlock()
 			claim.close()
 			return nil
 		})
@@ -306,6 +308,10 @@ func (cgs *cgSession) makeMsgKey(topic string, offset int64) string {
 }
 
 func (cgs *cgSession) pushMessageToClaim(claim *cgClaim, msg *message) {
+	if cgs.ctx.Err() != nil {
+		return
+	}
+
 	cgs.mMessages.Lock()
 
 	msgKey := cgs.makeMsgKey(claim.Topic(), msg.offset)
